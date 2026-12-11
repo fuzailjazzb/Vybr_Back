@@ -139,4 +139,32 @@ router.post('/stories/:id/react', auth, async (req, res) => {
   res.json({ ok: true });
 });
 
+// POST /api/feed/posts/:id/like
+router.post('/posts/:id/like', auth, async (req, res, next) => {
+    try {
+      const { liked } = req.body || {};
+      const incVal = liked ? 1 : -1;
+  
+      const updated = await Post.findByIdAndUpdate(
+        req.params.id,
+        { $inc: { likes: incVal } },
+        { new: true }
+      );
+  
+      if (!updated) {
+        return res.json({ ok: true, likes: Math.max(0, Number(req.body?.likes) || 0) });
+      }
+  
+      const safeLikes = Math.max(0, Number(updated.likes) || 0);
+      if (updated.likes !== safeLikes) {
+        updated.likes = safeLikes;
+        await updated.save();
+      }
+  
+      res.json({ ok: true, likes: safeLikes });
+    } catch (err) {
+      next(err);
+    }
+  });
+
 module.exports = router;
