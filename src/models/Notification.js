@@ -1,6 +1,6 @@
 const mongoose = require('mongoose');
 
-const notificationSchema = new mongoose.Schema(
+const NotificationSchema = new mongoose.Schema(
   {
     recipient: {
       type: mongoose.Schema.Types.ObjectId,
@@ -22,11 +22,16 @@ const notificationSchema = new mongoose.Schema(
       type: String,
       required: true,
       trim: true,
-      maxlength: 200,
+      maxlength: 240,
     },
     previewImage: {
       type: String,
       default: '',
+    },
+    requestStatus: {
+      type: String,
+      enum: ['pending', 'accepted', 'declined', 'none'],
+      default: 'none',
     },
     read: {
       type: Boolean,
@@ -37,6 +42,4 @@ const notificationSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-notificationSchema.index({ recipient: 1, createdAt: -1 });
-
-module.exports = mongoose.model('Notification', notificationSchema);
+module.exports = mongoose.model('Notification', NotificationSchema);

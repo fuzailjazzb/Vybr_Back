@@ -1,130 +1,154 @@
 const express = require('express');
-const mongoose = require('mongoose');
 const Notification = require('../models/Notification');
-const User = require('../models/User');
 const auth = require('../middleware/auth');
 
 const router = express.Router();
 
-router.use(auth);
-
-const ALLOWED_TYPES = ['like', 'comment', 'follow', 'friend_request', 'radar_ping'];
-
-const formatNotification = (n) => ({
-  id: n._id,
-  type: n.type,
-  message: n.message,
-  previewImage: n.previewImage || '',
-  read: n.read,
-  createdAt: n.createdAt,
-  actor:
-    n.actor && typeof n.actor === 'object'
+function serializeNotification(doc) {
+  const actorObj =
+    doc.actor && typeof doc.actor === 'object'
       ? {
-          id: n.actor._id,
-          username: n.actor.username,
-          name: n.actor.name,
-          avatar: n.actor.avatar || '',
-          vibe: n.actor.vibe || '',
+          id: String(doc.actor._id),
+          username: doc.actor.username,
+          name: doc.actor.name,
+          avatar: doc.actor.avatar,
+          vibe: doc.actor.vibe,
         }
-      : { id: n.actor },
-});
+      : { id: String(doc.actor) };
 
-// GET /api/notifications — Current user's notifications + unread count
-router.get('/', async (req, res) => {
-  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 30, 1), 100);
+  return {
+    id: String(doc._id),
+    type: doc.type,
+    message: doc.message,
+    previewImage: doc.previewImage || undefined,
+    requestStatus: doc.requestStatus || 'none',
+    read: Boolean(doc.read),
+    createdAt: doc.createdAt,
+    actor: actorObj,
+  };
+}
 
-  const [notifications, unreadCount] = await Promise.all([
-    Notification.find({ recipient: req.user._id })
+// GET /api/notifications
+router.get('/', auth, async (req, res, next) => {
+  try {
+    const docs = await Notification.find({ recipient: req.user._id })
       .sort({ createdAt: -1 })
-      .limit(limit)
-      .populate('actor', 'username name avatar vibe'),
-    Notification.countDocuments({ recipient: req.user._id, read: false }),
-  ]);
+      .limit(100)
+      .populate('actor', 'username name avatar vibe');
 
-  res.json({
-    unreadCount,
-    notifications: notifications.map(formatNotification),
-  });
+    const unreadCount = docs.filter((d) => !d.read).length;
+
+    res.json({
+      unreadCount,
+      notifications: docs.map(serializeNotification),
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
-// POST /api/notifications — Create a notification (actor is always req.user._id)
-router.post('/', async (req, res) => {
-  const { recipientId, type, message, previewImage } = req.body || {};
+// POST /api/notifications (e.g. friend request or radar ping from another screen)
+router.post('/', auth, async (req, res, next) => {
+  try {
+    const { recipientId, type, message, previewImage } = req.body || {};
+    if (!recipientId || !type || !message) {
+      return res.status(400).json({ message: 'recipientId, type and message are required' });
+    }
 
-  if (!recipientId || !mongoose.isValidObjectId(recipientId)) {
-    return res.status(400).json({ message: 'Valid recipientId is required' });
-  }
-  if (!ALLOWED_TYPES.includes(type)) {
-    return res.status(400).json({ message: 'Invalid notification type' });
-  }
-  if (typeof message !== 'string' || !message.trim()) {
-    return res.status(400).json({ message: 'Message is required' });
-  }
-  if (String(recipientId) === String(req.user._id)) {
-    return res.status(400).json({ message: 'Cannot notify yourself' });
-  }
+    const doc = await Notification.create({
+      recipient: recipientId,
+      actor: req.user._id,
+      type,
+      message: String(message).trim(),
+      previewImage: previewImage || '',
+      requestStatus: type === 'friend_request' ? 'pending' : 'none',
+      read: false,
+    });
 
-  const recipientExists = await User.exists({ _id: recipientId });
-  if (!recipientExists) {
-    return res.status(404).json({ message: 'Recipient not found' });
+    await doc.populate('actor', 'username name avatar vibe');
+
+    console.info('[NOTIF] Created notification', {
+      id: String(doc._id),
+      type: doc.type,
+      actor: String(req.user._id),
+      recipient: String(recipientId),
+    });
+
+    res.status(201).json({ notification: serializeNotification(doc) });
+  } catch (err) {
+    next(err);
   }
-
-  const doc = await Notification.create({
-    recipient: recipientId,
-    actor: req.user._id,
-    type,
-    message: message.trim().slice(0, 200),
-    previewImage: typeof previewImage === 'string' ? previewImage.trim() : '',
-  });
-
-  await doc.populate('actor', 'username name avatar vibe');
-  res.status(201).json({ notification: formatNotification(doc) });
 });
 
-// PATCH /api/notifications/read-all — Mark all current user's notifications as read
-router.patch('/read-all', async (req, res) => {
-  await Notification.updateMany(
-    { recipient: req.user._id, read: false },
-    { $set: { read: true } }
-  );
-  res.json({ ok: true });
+// PATCH /api/notifications/:id/read
+router.patch('/:id/read', auth, async (req, res, next) => {
+  try {
+    const updated = await Notification.findOneAndUpdate(
+      { _id: req.params.id, recipient: req.user._id },
+      { $set: { read: true } },
+      { new: true }
+    );
+    if (!updated) {
+      return res.status(404).json({ message: 'Notification not found' });
+    }
+    res.json({ ok: true, id: String(updated._id) });
+  } catch (err) {
+    next(err);
+  }
 });
 
-// PATCH /api/notifications/:id/read — Mark single notification as read
-router.patch('/:id/read', async (req, res) => {
-  if (!mongoose.isValidObjectId(req.params.id)) {
-    return res.status(400).json({ message: 'Invalid notification id' });
+// PATCH /api/notifications/:id/request-action
+router.patch('/:id/request-action', auth, async (req, res, next) => {
+  try {
+    const { action } = req.body || {};
+    if (!['accept', 'decline'].includes(action)) {
+      return res.status(400).json({ message: 'Action must be accept or decline' });
+    }
+
+    const nextStatus = action === 'accept' ? 'accepted' : 'declined';
+    const updated = await Notification.findOneAndUpdate(
+      { _id: req.params.id, recipient: req.user._id },
+      { $set: { read: true, requestStatus: nextStatus } },
+      { new: true }
+    );
+
+    if (!updated) {
+      return res.status(404).json({ message: 'Notification not found' });
+    }
+
+    res.json({ ok: true, requestStatus: nextStatus });
+  } catch (err) {
+    next(err);
   }
-
-  const updated = await Notification.findOneAndUpdate(
-    { _id: req.params.id, recipient: req.user._id },
-    { $set: { read: true } },
-    { new: true }
-  ).populate('actor', 'username name avatar vibe');
-
-  if (!updated) {
-    return res.status(404).json({ message: 'Notification not found' });
-  }
-
-  res.json({ notification: formatNotification(updated) });
 });
 
-// DELETE /api/notifications/:id — Delete a notification owned by current user
-router.delete('/:id', async (req, res) => {
-  if (!mongoose.isValidObjectId(req.params.id)) {
-    return res.status(400).json({ message: 'Invalid notification id' });
+// PATCH /api/notifications/read-all
+router.patch('/read-all', auth, async (req, res, next) => {
+  try {
+    await Notification.updateMany(
+      { recipient: req.user._id, read: false },
+      { $set: { read: true } }
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
   }
+});
 
-  const deleted = await Notification.findOneAndDelete({
-    _id: req.params.id,
-    recipient: req.user._id,
-  });
-
-  if (!deleted) {
-    return res.status(404).json({ message: 'Notification not found' });
+// DELETE /api/notifications/:id
+router.delete('/:id', auth, async (req, res, next) => {
+  try {
+    const deleted = await Notification.findOneAndDelete({
+      _id: req.params.id,
+      recipient: req.user._id,
+    });
+    if (!deleted) {
+      return res.status(404).json({ message: 'Notification not found' });
+    }
+    res.json({ ok: true, id: String(deleted._id) });
+  } catch (err) {
+    next(err);
   }
-
-  res.json({ ok: true });
 });
 
 module.exports = router;
