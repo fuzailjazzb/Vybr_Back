@@ -85,7 +85,12 @@ router.post('/register', async (req, res) => {
 router.post('/login', async (req, res) => {
   const { identifier, password } = req.body || {};
 
-  if (typeof identifier !== 'string' || typeof password !== 'string') {
+  if (
+    typeof identifier !== 'string' ||
+    typeof password !== 'string' ||
+    !identifier.trim() ||
+    !password.trim()
+  ) {
     console.warn('[AUTH] Login failed: missing identifier or password');
     return res.status(400).json({ message: 'Identifier and password are required' });
   }
