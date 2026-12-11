@@ -19,6 +19,16 @@ app.use(
     legacyHeaders: false,
   })
 );
+app.use('/api/auth', (req, res, next) => {
+  console.info('[AUTH REQ]', {
+    method: req.method,
+    path: req.originalUrl,
+    ip: req.ip,
+    time: new Date().toISOString(),
+  });
+  next();
+});
+
 
 app.get('/api/health', (req, res) => {
   res.json({ ok: true, name: 'vybr-api', time: new Date().toISOString() });
