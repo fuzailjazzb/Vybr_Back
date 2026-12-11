@@ -11,6 +11,7 @@ app.set('trust proxy', 1);
 app.use(helmet());
 app.use(cors());
 app.use(express.json({ limit: '1mb' }));
+
 app.use(
   '/api',
   rateLimit({
@@ -20,6 +21,7 @@ app.use(
     legacyHeaders: false,
   })
 );
+
 app.use('/api/auth', (req, res, next) => {
   console.info('[AUTH REQ]', {
     method: req.method,
@@ -30,7 +32,6 @@ app.use('/api/auth', (req, res, next) => {
   next();
 });
 
-
 app.get('/api/health', (req, res) => {
   res.json({ ok: true, name: 'vybr-api', time: new Date().toISOString() });
 });
@@ -38,20 +39,46 @@ app.get('/api/health', (req, res) => {
 app.use('/api/auth', require('./src/routes/auth'));
 app.use('/api/radar', require('./src/routes/radar'));
 app.use('/api/notifications', require('./src/routes/notifications'));
+app.use('/api/messages', require('./src/routes/messages'));
 
 app.use((req, res) => {
   res.status(404).json({ message: 'Route not found' });
 });
 
 app.use((err, req, res, next) => {
-  console.error(err);
-  res.status(500).json({ message: 'Something went wrong' });
+  if (err?.name === 'CastError') {
+    return res.status(400).json({ message: 'Invalid resource ID' });
+  }
+  if (err?.name === 'ValidationError') {
+    const firstMsg = Object.values(err.errors || {})[0]?.message;
+    return res.status(400).json({ message: firstMsg || 'Validation failed' });
+  }
+  console.error('[SERVER ERR]', err);
+  res.status(err?.status || 500).json({ message: 'Something went wrong' });
 });
 
 const PORT = process.env.PORT || 5000;
+let server;
 
-connectDB().then(() => {
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Vybr API running on port ${PORT}`);
+connectDB()
+  .then(() => {
+    server = app.listen(PORT, '0.0.0.0', () => {
+      console.log(`Vybr API running on port ${PORT}`);
+    });
+  })
+  .catch((err) => {
+    console.error('[DB STARTUP ERR]', err);
+    process.exit(1);
   });
-});
+
+const shutdown = (signal) => {
+  console.info(`[SERVER] ${signal} received, closing cleanly...`);
+  if (server) {
+    server.close(() => process.exit(0));
+  } else {
+    process.exit(0);
+  }
+};
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
