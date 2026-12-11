@@ -1,0 +1,7 @@
+cat << 'EOF' > .gitignore
+node_modules/
+node_modules
+.env
+.env.*
+*.log
+EOF
