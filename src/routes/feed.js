@@ -167,4 +167,51 @@ router.post('/posts/:id/like', auth, async (req, res, next) => {
     }
   });
 
+  // GET /api/feed/posts/:id/comments
+router.get('/posts/:id/comments', auth, async (req, res, next) => {
+    try {
+      const doc = await Post.findById(req.params.id).lean();
+      if (!doc) {
+        return res.json({ comments: [] });
+      }
+      res.json({ comments: Array.isArray(doc.postComments) ? doc.postComments : [] });
+    } catch (err) {
+      next(err);
+    }
+  });
+  
+  // POST /api/feed/posts/:id/comments
+  router.post('/posts/:id/comments', auth, async (req, res, next) => {
+    try {
+      const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      if (!text) {
+        return res.status(400).json({ message: 'Comment text is required' });
+      }
+  
+      const commentItem = {
+        id: `cmt-${Date.now()}`,
+        author: req.user.name || req.user.username || 'Vybr User',
+        handle: req.user.username ? `@${req.user.username}` : '@vybr.user',
+        text,
+        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      };
+  
+      const updated = await Post.findByIdAndUpdate(
+        req.params.id,
+        {
+          $push: { postComments: commentItem },
+          $inc: { comments: 1 },
+        },
+        { new: true }
+      );
+  
+      res.status(201).json({
+        comment: commentItem,
+        commentsCount: updated ? Number(updated.comments) : undefined,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
 module.exports = router;
