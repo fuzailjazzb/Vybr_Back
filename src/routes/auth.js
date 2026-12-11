@@ -1,3 +1,25 @@
+const express = require('express');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const User = require('../models/User');
+const auth = require('../middleware/auth');
+
+const router = express.Router();
+
+const signToken = (id) =>
+  jwt.sign({ id }, process.env.JWT_SECRET, { expiresIn: '30d' });
+
+const publicUser = (u) => ({
+  id: u._id,
+  username: u.username,
+  name: u.name,
+  email: u.email,
+  avatar: u.avatar,
+  bio: u.bio,
+  vibe: u.vibe,
+  visible: u.visible,
+});
+
 router.post('/register', async (req, res) => {
   const { username, name, email, password } = req.body || {};
   const cleanUsername = typeof username === 'string' ? username.toLowerCase().trim() : '';
@@ -94,3 +116,9 @@ router.post('/login', async (req, res) => {
 
   res.json({ token: signToken(user._id), user: publicUser(user) });
 });
+
+router.get('/me', auth, (req, res) => {
+  res.json({ user: publicUser(req.user) });
+});
+
+module.exports = router;
