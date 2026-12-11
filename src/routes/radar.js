@@ -1,122 +1,142 @@
 const express = require('express');
 const User = require('../models/User');
 const auth = require('../middleware/auth');
-const { isValidCoords, bearing } = require('../utils/geo');
 
 const router = express.Router();
 
-const RADIUS = 500; // meters
-const FRESH_MS = 15 * 60 * 1000; // a location older than 15 minutes is ignored
+const MAX_RADIUS_METERS = 500;
 
-router.use(auth);
+function haversineMeters(a, b) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371000;
+  const dLat = toRad(b.latitude - a.latitude);
+  const dLon = toRad(b.longitude - a.longitude);
+  const lat1 = toRad(a.latitude);
+  const lat2 = toRad(b.latitude);
 
-// Turn "Visible to others" on or off.
-// ON requires coordinates (the app asks for location permission first).
-router.put('/visibility', async (req, res) => {
-  const { visible, latitude, longitude } = req.body || {};
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
 
-  if (typeof visible !== 'boolean') {
-    return res.status(400).json({ message: 'visible must be true or false' });
-  }
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+}
 
-  if (visible) {
-    if (!isValidCoords(latitude, longitude)) {
-      return res.status(400).json({ message: 'Valid latitude and longitude are required' });
+function bearingDeg(from, to) {
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const toDeg = (rad) => (rad * 180) / Math.PI;
+  const lat1 = toRad(from.latitude);
+  const lat2 = toRad(to.latitude);
+  const dLon = toRad(to.longitude - from.longitude);
+
+  const y = Math.sin(dLon) * Math.cos(lat2);
+  const x =
+    Math.cos(lat1) * Math.sin(lat2) -
+    Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon);
+
+  return (toDeg(Math.atan2(y, x)) + 360) % 360;
+}
+
+// PUT /api/radar/visibility
+router.put('/visibility', auth, async (req, res, next) => {
+  try {
+    const { visible, latitude, longitude } = req.body || {};
+    const isVisible = Boolean(visible);
+
+    const update = { visible: isVisible };
+    if (
+      isVisible &&
+      typeof latitude === 'number' &&
+      typeof longitude === 'number'
+    ) {
+      update.location = {
+        type: 'Point',
+        coordinates: [longitude, latitude],
+      };
+      update.lastSeenAt = new Date();
     }
-    await User.updateOne(
-      { _id: req.user._id },
-      {
-        $set: {
-          visible: true,
-          location: { type: 'Point', coordinates: [longitude, latitude] },
-          locationUpdatedAt: new Date(),
-        },
-      }
-    );
-  } else {
-    // Hidden means the location is deleted from the database.
-    await User.updateOne(
-      { _id: req.user._id },
-      { $set: { visible: false }, $unset: { location: '', locationUpdatedAt: '' } }
-    );
-  }
 
-  res.json({ visible });
+    const updated = await User.findByIdAndUpdate(req.user._id, { $set: update }, { new: true });
+
+    console.info('[RADAR] Visibility updated', {
+      userId: String(req.user._id),
+      visible: isVisible,
+      time: new Date().toISOString(),
+    });
+
+    res.json({ ok: true, visible: Boolean(updated?.visible) });
+  } catch (err) {
+    next(err);
+  }
 });
 
-// Refresh your location while visible (the app calls this every so often).
-router.post('/location', async (req, res) => {
-  const { latitude, longitude } = req.body || {};
+// POST /api/radar/location
+router.post('/location', auth, async (req, res, next) => {
+  try {
+    const { latitude, longitude } = req.body || {};
+    if (typeof latitude !== 'number' || typeof longitude !== 'number') {
+      return res.status(400).json({ message: 'Valid latitude and longitude required' });
+    }
 
-  if (!req.user.visible) {
-    return res.status(403).json({ message: 'Turn on visibility first' });
-  }
-  if (!isValidCoords(latitude, longitude)) {
-    return res.status(400).json({ message: 'Valid latitude and longitude are required' });
-  }
-
-  await User.updateOne(
-    { _id: req.user._id },
-    {
+    await User.findByIdAndUpdate(req.user._id, {
       $set: {
         location: { type: 'Point', coordinates: [longitude, latitude] },
-        locationUpdatedAt: new Date(),
+        lastSeenAt: new Date(),
       },
-    }
-  );
+    });
 
-  res.json({ ok: true });
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
 });
 
-// People within 500 m who are visible. Mutual: if you are hidden, you see nobody.
-router.get('/nearby', async (req, res) => {
-  const me = req.user;
+// GET /api/radar/nearby
+router.get('/nearby', auth, async (req, res, next) => {
+  try {
+    const me = await User.findById(req.user._id).lean();
+    if (!me || !me.visible || !Array.isArray(me.location?.coordinates)) {
+      return res.json({ visible: false, radius: MAX_RADIUS_METERS, users: [] });
+    }
 
-  if (!me.visible || !me.location?.coordinates?.length) {
-    return res.json({ visible: false, radius: RADIUS, users: [] });
-  }
+    const myCoords = {
+      latitude: me.location.coordinates[1],
+      longitude: me.location.coordinates[0],
+    };
 
-  const myCoords = me.location.coordinates;
+    const candidates = await User.find({
+      _id: { $ne: me._id },
+      visible: true,
+      'location.coordinates.0': { $exists: true },
+      'location.coordinates.1': { $exists: true },
+    })
+      .select('username name avatar vibe location')
+      .lean();
 
-  const found = await User.aggregate([
-    {
-      $geoNear: {
-        near: { type: 'Point', coordinates: myCoords },
-        distanceField: 'distance',
-        maxDistance: RADIUS,
-        spherical: true,
-        query: {
+    const users = candidates
+      .map((u) => {
+        const theirCoords = {
+          latitude: u.location.coordinates[1],
+          longitude: u.location.coordinates[0],
+        };
+        const dist = Math.round(haversineMeters(myCoords, theirCoords));
+        return {
+          id: String(u._id),
+          username: u.username,
+          name: u.name || u.username,
+          avatar: u.avatar,
+          vibe: u.vibe || 'Exploring nearby',
+          mutual: 0,
+          distance: dist,
+          bearing: Math.round(bearingDeg(myCoords, theirCoords)),
           visible: true,
-          _id: { $ne: me._id },
-          locationUpdatedAt: { $gte: new Date(Date.now() - FRESH_MS) },
-        },
-      },
-    },
-    { $limit: 50 },
-    {
-      $project: {
-        username: 1,
-        name: 1,
-        avatar: 1,
-        vibe: 1,
-        distance: 1,
-        'location.coordinates': 1,
-      },
-    },
-  ]);
+        };
+      })
+      .filter((u) => u.distance <= MAX_RADIUS_METERS);
 
-  // Exact coordinates never leave the server: only rounded distance and direction.
-  const users = found.map((u) => ({
-    id: u._id,
-    username: u.username,
-    name: u.name,
-    avatar: u.avatar,
-    vibe: u.vibe,
-    distance: Math.max(10, Math.round(u.distance / 10) * 10),
-    bearing: bearing(myCoords, u.location.coordinates),
-  }));
-
-  res.json({ visible: true, radius: RADIUS, users });
+    res.json({ visible: true, radius: MAX_RADIUS_METERS, users });
+  } catch (err) {
+    next(err);
+  }
 });
 
 module.exports = router;
