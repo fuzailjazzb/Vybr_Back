@@ -1,16 +1,27 @@
-// src/routes/messages.js
 const express = require('express');
+const mongoose = require('mongoose');
 const MessageThread = require('../models/MessageThread');
+const ChatMessage = require('../models/ChatMessage');
 const User = require('../models/User');
 const auth = require('../middleware/auth');
 
 const router = express.Router();
+
+function isValidObjectId(id) {
+  return typeof id === 'string' && mongoose.Types.ObjectId.isValid(id);
+}
 
 function formatTimeShort(dateVal) {
   if (!dateVal) return 'Now';
   const d = new Date(dateVal);
   if (Number.isNaN(d.getTime())) return 'Now';
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function formatClock(d) {
+  const dt = new Date(d || Date.now());
+  if (Number.isNaN(dt.getTime())) return 'Now';
+  return dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
 function serializeThread(doc) {
@@ -52,19 +63,33 @@ router.post('/start', auth, async (req, res, next) => {
     let targetPeer = null;
 
     if (peerId) {
-      targetPeer = await User.findById(peerId).select('name username avatar visible vibe');
+      if (!isValidObjectId(String(peerId))) {
+        return res.status(400).json({ message: 'Invalid peerId' });
+      }
+      targetPeer = await User.findById(peerId).select(
+        'name username avatar visible vibe'
+      );
     } else if (username) {
       const clean = String(username).replace(/^@/, '').toLowerCase().trim();
+      if (!clean) {
+        return res.status(400).json({ message: 'Username is required' });
+      }
       targetPeer = await User.findOne({ username: clean }).select(
         'name username avatar visible vibe'
       );
+    } else {
+      return res
+        .status(400)
+        .json({ message: 'peerId or username is required' });
     }
 
     if (!targetPeer) {
       return res.status(404).json({ message: 'User not found' });
     }
     if (String(targetPeer._id) === String(req.user._id)) {
-      return res.status(400).json({ message: 'Cannot start a chat with yourself' });
+      return res
+        .status(400)
+        .json({ message: 'Cannot start a chat with yourself' });
     }
 
     const thread = await MessageThread.findOneAndUpdate(
@@ -81,7 +106,121 @@ router.post('/start', auth, async (req, res, next) => {
       { new: true, upsert: true }
     ).populate('peer', 'name username avatar visible vibe');
 
+    console.info('[MSG] Thread started', {
+      owner: String(req.user._id),
+      peer: String(targetPeer._id),
+    });
+
     res.status(201).json({ thread: serializeThread(thread) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/messages/:peerId
+router.get('/:peerId', auth, async (req, res, next) => {
+  try {
+    const me = req.user._id;
+    const peer = req.params.peerId;
+
+    if (!isValidObjectId(peer)) {
+      return res.status(400).json({ message: 'Invalid peerId' });
+    }
+
+    const docs = await ChatMessage.find({
+      $or: [
+        { sender: me, recipient: peer },
+        { sender: peer, recipient: me },
+      ],
+    })
+      .sort({ createdAt: 1 })
+      .limit(100);
+
+    const messages = docs.map((m) => ({
+      id: String(m._id),
+      from: String(m.sender) === String(me) ? 'me' : 'them',
+      text: m.text,
+      time: formatClock(m.createdAt),
+    }));
+
+    res.json({ messages });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/messages/:peerId  -> { text }
+router.post('/:peerId', auth, async (req, res, next) => {
+  try {
+    const me = req.user._id;
+    const peer = req.params.peerId;
+    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+
+    if (!isValidObjectId(peer)) {
+      return res.status(400).json({ message: 'Invalid peerId' });
+    }
+    if (!text) {
+      return res.status(400).json({ message: 'Message text is required' });
+    }
+    if (String(me) === String(peer)) {
+      return res
+        .status(400)
+        .json({ message: 'Cannot send message to yourself' });
+    }
+
+    const recipientExists = await User.exists({ _id: peer });
+    if (!recipientExists) {
+      return res.status(404).json({ message: 'Recipient not found' });
+    }
+
+    const created = await ChatMessage.create({
+      sender: me,
+      recipient: peer,
+      text,
+    });
+
+    const now = new Date();
+
+    await Promise.all([
+      MessageThread.findOneAndUpdate(
+        { owner: me, peer },
+        {
+          $set: {
+            lastMessage: text,
+            lastMessageAt: now,
+            unreadCount: 0,
+          },
+        },
+        { upsert: true }
+      ),
+      MessageThread.findOneAndUpdate(
+        { owner: peer, peer: me },
+        {
+          $set: {
+            lastMessage: text,
+            lastMessageAt: now,
+          },
+          $inc: { unreadCount: 1 },
+        },
+        { upsert: true }
+      ),
+    ]);
+
+    console.info('[MSG] Message sent', {
+      id: String(created._id),
+      sender: String(me),
+      recipient: String(peer),
+      time: now.toISOString(),
+    });
+
+    res.status(201).json({
+      message: {
+        id: String(created._id),
+        from: 'me',
+        text: created.text,
+        time: formatClock(created.createdAt),
+      },
+    });
   } catch (err) {
     next(err);
   }
@@ -90,6 +229,10 @@ router.post('/start', auth, async (req, res, next) => {
 // PATCH /api/messages/:peerId/read
 router.patch('/:peerId/read', auth, async (req, res, next) => {
   try {
+    if (!isValidObjectId(req.params.peerId)) {
+      return res.status(400).json({ message: 'Invalid peerId' });
+    }
+
     await MessageThread.findOneAndUpdate(
       { owner: req.user._id, peer: req.params.peerId },
       { $set: { unreadCount: 0 } }
@@ -100,9 +243,33 @@ router.patch('/:peerId/read', auth, async (req, res, next) => {
   }
 });
 
+// DELETE /api/messages/message/:messageId
+router.delete('/message/:messageId', auth, async (req, res, next) => {
+  try {
+    if (!isValidObjectId(req.params.messageId)) {
+      return res.status(400).json({ message: 'Invalid messageId' });
+    }
+
+    const deleted = await ChatMessage.findOneAndDelete({
+      _id: req.params.messageId,
+      sender: req.user._id,
+    });
+    if (!deleted) {
+      return res.status(404).json({ message: 'Message not found' });
+    }
+    res.json({ ok: true, id: String(deleted._id) });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // DELETE /api/messages/:peerId
 router.delete('/:peerId', auth, async (req, res, next) => {
   try {
+    if (!isValidObjectId(req.params.peerId)) {
+      return res.status(400).json({ message: 'Invalid peerId' });
+    }
+
     await MessageThread.findOneAndDelete({
       owner: req.user._id,
       peer: req.params.peerId,
