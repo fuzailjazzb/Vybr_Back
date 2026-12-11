@@ -1,62 +1,129 @@
 const express = require('express');
+const Story = require('../models/Story');
+const Post = require('../models/Post');
 const auth = require('../middleware/auth');
 
 const router = express.Router();
 
-const SEED_STORIES = [
-  {
-    id: 'st-1',
-    name: 'Aarav',
-    avatar: 'https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?w=200&auto=format&fit=crop',
-    image: 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=900&auto=format&fit=crop',
-  },
-  {
-    id: 'st-2',
-    name: 'Meera',
-    avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200&auto=format&fit=crop',
-    image: 'https://images.unsplash.com/photo-1492684223066-81342ee5ff30?w=900&auto=format&fit=crop',
-  },
-  {
-    id: 'st-3',
-    name: 'Kabir',
-    avatar: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=200&auto=format&fit=crop',
-    image: 'https://images.unsplash.com/photo-1519681393784-d120267933ba?w=900&auto=format&fit=crop',
-  },
-];
+const DEFAULT_AVATAR =
+  'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200&auto=format&fit=crop';
 
-const SEED_POSTS = [
-  {
-    id: 'post-1',
-    author: 'Aarav Mehta',
-    handle: '@aarav.vibe',
-    avatar: 'https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?w=200&auto=format&fit=crop',
-    time: '18m ago',
-    vibe: 'Night Radar',
-    caption: 'Late night synth session near the city lights. Who else is exploring nearby?',
-    image: 'https://images.unsplash.com/photo-1514525253161-7a46d19cd819?w=900&auto=format&fit=crop',
-    likes: 128,
-    comments: 14,
-  },
-  {
-    id: 'post-2',
-    author: 'Meera Nair',
-    handle: '@meera.nights',
-    avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200&auto=format&fit=crop',
-    time: '1h ago',
-    vibe: 'Neon Lounge',
-    caption: 'Good music, glass reflections, and zero rush.',
-    image: 'https://images.unsplash.com/photo-1492684223066-81342ee5ff30?w=900&auto=format&fit=crop',
-    likes: 246,
-    comments: 29,
-  },
-];
+function serializeStory(doc) {
+  return {
+    id: String(doc._id),
+    name: doc.name,
+    avatar: doc.avatar || DEFAULT_AVATAR,
+    image: doc.image,
+    mediaType: doc.mediaType || 'image',
+    caption: doc.caption || '',
+  };
+}
+
+function serializePost(doc) {
+  return {
+    id: String(doc._id),
+    author: doc.author,
+    handle: doc.handle,
+    avatar: doc.avatar || DEFAULT_AVATAR,
+    time: doc.time || 'Just now',
+    vibe: doc.vibe || 'Vybr Vibe',
+    caption: doc.caption,
+    image: doc.image,
+    mediaType: doc.mediaType || 'image',
+    likes: Number(doc.likes) || 0,
+    comments: Number(doc.comments) || 0,
+  };
+}
 
 // GET /api/feed
-router.get('/', auth, async (req, res) => {
-  res.json({
-    stories: SEED_STORIES,
-    posts: SEED_POSTS,
-  });
+router.get('/', auth, async (req, res, next) => {
+  try {
+    const [storyDocs, postDocs] = await Promise.all([
+      Story.find({}).sort({ createdAt: -1 }).limit(30),
+      Post.find({}).sort({ createdAt: -1 }).limit(50),
+    ]);
+
+    res.json({
+      stories: storyDocs.map(serializeStory),
+      posts: postDocs.map(serializePost),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/feed/stories
+router.post('/stories', auth, async (req, res, next) => {
+  try {
+    const { image, caption, mediaType } = req.body || {};
+    if (typeof image !== 'string' || !image.trim()) {
+      return res.status(400).json({ message: 'Story media is required' });
+    }
+
+    const displayName = req.user.name || req.user.username || 'Vybr User';
+    const created = await Story.create({
+      author: req.user._id,
+      name: displayName,
+      avatar: req.user.avatar || DEFAULT_AVATAR,
+      image: image.trim(),
+      mediaType: mediaType === 'video' ? 'video' : 'image',
+      caption: typeof caption === 'string' ? caption.trim() : '',
+    });
+
+    console.info('[FEED] Story created', {
+      id: String(created._id),
+      userId: String(req.user._id),
+      mediaType: created.mediaType,
+      time: new Date().toISOString(),
+    });
+
+    res.status(201).json({ story: serializeStory(created) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/feed/posts
+router.post('/posts', auth, async (req, res, next) => {
+  try {
+    const { image, caption, vibe, mediaType } = req.body || {};
+    if (typeof image !== 'string' || !image.trim()) {
+      return res.status(400).json({ message: 'Post media is required' });
+    }
+    if (typeof caption !== 'string' || !caption.trim()) {
+      return res.status(400).json({ message: 'Post caption is required' });
+    }
+
+    const authorName = req.user.name || req.user.username || 'Vybr User';
+    const handle = req.user.username
+      ? `@${String(req.user.username).replace(/^@/, '')}`
+      : '@vybr.user';
+
+    const created = await Post.create({
+      authorId: req.user._id,
+      author: authorName,
+      handle,
+      avatar: req.user.avatar || DEFAULT_AVATAR,
+      time: 'Just now',
+      vibe: typeof vibe === 'string' && vibe.trim() ? vibe.trim() : 'Vybr Moment',
+      caption: caption.trim(),
+      image: image.trim(),
+      mediaType: mediaType === 'video' ? 'video' : 'image',
+      likes: 0,
+      comments: 0,
+    });
+
+    console.info('[FEED] Post created', {
+      id: String(created._id),
+      userId: String(req.user._id),
+      mediaType: created.mediaType,
+      time: new Date().toISOString(),
+    });
+
+    res.status(201).json({ post: serializePost(created) });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // POST /api/feed/stories/:id/react
