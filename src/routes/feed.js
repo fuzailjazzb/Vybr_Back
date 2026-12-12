@@ -505,34 +505,31 @@ router.post('/posts/:id/like', auth, async (req, res, next) => {
 router.get('/posts/:id/comments', auth, async (req, res, next) => {
   try {
     if (!isValidObjectId(req.params.id)) {
-      return res.json({ comments: [] });
+      return res.json({ comments: [], total: 0 });
     }
 
     const doc = await Post.findById(req.params.id).lean();
     if (!doc) {
-      return res.json({ comments: [] });
+      return res.json({ comments: [], total: 0 });
     }
 
-    const comments = Array.isArray(doc.postComments) ? doc.postComments : [];
-    console.info('[FEED] Fetched post comments', {
-      postId: String(doc._id),
-      userId: String(req.user._id),
-      count: comments.length,
-      time: new Date().toISOString(),
-    });
+    const allComments = Array.isArray(doc.postComments) ? doc.postComments : [];
+    const skip = Math.max(0, Number(req.query?.skip) || 0);
+    const limit = Number(req.query?.limit);
 
-    res.json({ comments });
-  } catch (err) {
-    console.error('[FEED] GET /posts/:id/comments error', {
-      postId: req.params.id,
-      userId: req.user?._id ? String(req.user._id) : undefined,
-      message: err.message,
-      time: new Date().toISOString(),
+    const sliced =
+      Number.isFinite(limit) && limit > 0
+        ? allComments.slice(skip, skip + limit)
+        : allComments;
+
+    res.json({
+      comments: sliced,
+      total: allComments.length,
     });
+  } catch (err) {
     next(err);
   }
 });
-
 // POST /api/feed/posts/:id/comments
 router.post('/posts/:id/comments', auth, async (req, res, next) => {
   try {
