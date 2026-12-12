@@ -102,7 +102,8 @@ function serializeStory(doc, userMap = {}) {
   };
 }
 
-function serializePost(doc, currentUserId, userMap = {}) {
+function serializePost(doc, currentUserId, userMap = {}, savedSet = new Set()) {
+  const postId = String(doc._id);
   const liveUser = doc.authorId ? userMap[String(doc.authorId)] : null;
   const resolvedAuthor =
     (liveUser && (liveUser.name || liveUser.username)) || doc.author || '';
@@ -115,7 +116,8 @@ function serializePost(doc, currentUserId, userMap = {}) {
   const resolvedType = detectMediaType(doc.mediaType, doc.image);
 
   return {
-    id: String(doc._id),
+    id: postId,
+    authorId: doc.authorId ? String(doc.authorId) : undefined,
     author: resolvedAuthor,
     name: resolvedAuthor,
     handle: resolvedHandle,
@@ -131,6 +133,7 @@ function serializePost(doc, currentUserId, userMap = {}) {
     isMine: currentUserId
       ? String(doc.authorId) === String(currentUserId)
       : false,
+    isSaved: savedSet.has(postId),
     createdAt: doc.createdAt,
     likes: Math.max(0, Number(doc.likes) || 0),
     comments: Math.max(0, Number(doc.comments) || 0),
@@ -141,21 +144,34 @@ function serializePost(doc, currentUserId, userMap = {}) {
 router.get('/', auth, async (req, res, next) => {
   try {
     const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-    const [storyDocs, postDocs] = await Promise.all([
-      Story.find({
-        $or: [
-          { expiresAt: { $gt: new Date() } },
-          {
-            expiresAt: { $exists: false },
-            createdAt: { $gt: twentyFourHoursAgo },
-          },
-        ],
-      })
-        .sort({ createdAt: -1 })
-        .limit(30)
-        .lean(),
-      Post.find({}).sort({ createdAt: -1 }).limit(50).lean(),
-    ]);
+    const targetUserId = isValidObjectId(req.query?.targetUserId)
+      ? req.query.targetUserId
+      : String(req.user._id);
+
+    const [storyDocs, postDocs, currentUserDoc, targetUserDoc] =
+      await Promise.all([
+        Story.find({
+          $or: [
+            { expiresAt: { $gt: new Date() } },
+            {
+              expiresAt: { $exists: false },
+              createdAt: { $gt: twentyFourHoursAgo },
+            },
+          ],
+        })
+          .sort({ createdAt: -1 })
+          .limit(30)
+          .lean(),
+        Post.find({}).sort({ createdAt: -1 }).limit(50).lean(),
+        User.findById(req.user._id)
+          .select('following savedPosts')
+          .lean(),
+        User.findById(targetUserId)
+          .select(
+            'name username avatar bio vibe isPrivate followers following'
+          )
+          .lean(),
+      ]);
 
     const userIds = new Set();
     storyDocs.forEach((s) => {
@@ -177,28 +193,211 @@ router.get('/', auth, async (req, res, next) => {
       userMap[String(u._id)] = u;
     });
 
+    const savedSet = new Set(
+      Array.isArray(currentUserDoc?.savedPosts)
+        ? currentUserDoc.savedPosts.map(String)
+        : []
+    );
+
     const serializedPosts = postDocs.map((p) =>
-      serializePost(p, req.user._id, userMap)
+      serializePost(p, req.user._id, userMap, savedSet)
     );
     const videoPostIds = serializedPosts
       .filter((p) => p.mediaType === 'video')
       .map((p) => p.id);
 
+    const targetFollowers = Array.isArray(targetUserDoc?.followers)
+      ? targetUserDoc.followers
+      : [];
+    const targetFollowing = Array.isArray(targetUserDoc?.following)
+      ? targetUserDoc.following
+      : [];
+    const myFollowingIds = Array.isArray(currentUserDoc?.following)
+      ? currentUserDoc.following.map(String)
+      : [];
+
+    const followersCount = targetFollowers.length;
+    const followingCount = targetFollowing.length;
+    const isFollowing = myFollowingIds.includes(String(targetUserId));
+
     console.info('[FEED] Fetched feed', {
       userId: String(req.user._id),
+      targetUserId,
       storiesCount: storyDocs.length,
       postsCount: serializedPosts.length,
       videoPostsCount: videoPostIds.length,
-      videoPostIds,
+      followersCount,
+      followingCount,
       time: new Date().toISOString(),
     });
 
     res.json({
       stories: storyDocs.map((s) => serializeStory(s, userMap)),
       posts: serializedPosts,
+      followersCount,
+      followingCount,
+      isFollowing,
+      profile: targetUserDoc
+        ? {
+            id: String(targetUserDoc._id),
+            name: targetUserDoc.name || '',
+            username: targetUserDoc.username || '',
+            avatar: targetUserDoc.avatar || DEFAULT_AVATAR,
+            bio: targetUserDoc.bio || '',
+            vibe: targetUserDoc.vibe || '',
+            isPrivate: Boolean(targetUserDoc.isPrivate),
+            followersCount,
+            followingCount,
+            isFollowing,
+          }
+        : undefined,
     });
   } catch (err) {
     console.error('[FEED] GET / error', {
+      userId: req.user?._id ? String(req.user._id) : undefined,
+      message: err.message,
+      time: new Date().toISOString(),
+    });
+    next(err);
+  }
+});
+
+// PATCH /api/feed/profile (Update profile details & public/private flag)
+router.patch('/profile', auth, async (req, res, next) => {
+  try {
+    const { name, username, avatar, bio, vibe, isPrivate } = req.body || {};
+    const updates = {};
+
+    if (typeof name === 'string' && name.trim()) {
+      updates.name = name.trim();
+    }
+    if (typeof username === 'string' && username.trim()) {
+      updates.username = username.trim().replace(/^@/, '');
+    }
+    if (typeof avatar === 'string' && avatar.trim()) {
+      updates.avatar = avatar.trim();
+    }
+    if (typeof bio === 'string') {
+      updates.bio = bio.trim();
+    }
+    if (typeof vibe === 'string') {
+      updates.vibe = vibe.trim();
+    }
+    if (typeof isPrivate === 'boolean') {
+      updates.isPrivate = isPrivate;
+    }
+
+    const updatedUser = await User.findByIdAndUpdate(
+      req.user._id,
+      { $set: updates },
+      { new: true }
+    )
+      .select('name username avatar bio vibe isPrivate followers following')
+      .lean();
+
+    if (!updatedUser) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    console.info('[FEED] Profile updated', {
+      userId: String(req.user._id),
+      updatedFields: Object.keys(updates),
+      isPrivate: Boolean(updatedUser.isPrivate),
+      time: new Date().toISOString(),
+    });
+
+    res.json({
+      ok: true,
+      profile: {
+        id: String(updatedUser._id),
+        name: updatedUser.name || '',
+        username: updatedUser.username || '',
+        avatar: updatedUser.avatar || DEFAULT_AVATAR,
+        bio: updatedUser.bio || '',
+        vibe: updatedUser.vibe || '',
+        isPrivate: Boolean(updatedUser.isPrivate),
+        followersCount: Array.isArray(updatedUser.followers)
+          ? updatedUser.followers.length
+          : 0,
+        followingCount: Array.isArray(updatedUser.following)
+          ? updatedUser.following.length
+          : 0,
+      },
+    });
+  } catch (err) {
+    console.error('[FEED] PATCH /profile error', {
+      userId: req.user?._id ? String(req.user._id) : undefined,
+      message: err.message,
+      time: new Date().toISOString(),
+    });
+    next(err);
+  }
+});
+
+// POST /api/feed/users/:id/follow (Follow / Unfollow user with real counts)
+router.post('/users/:id/follow', auth, async (req, res, next) => {
+  try {
+    const targetId = req.params.id;
+    if (!isValidObjectId(targetId)) {
+      return res.status(400).json({ message: 'Invalid user ID' });
+    }
+    if (String(targetId) === String(req.user._id)) {
+      return res.status(400).json({ message: 'You cannot follow yourself' });
+    }
+
+    const [me, target] = await Promise.all([
+      User.findById(req.user._id),
+      User.findById(targetId),
+    ]);
+
+    if (!me || !target) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    me.following = Array.isArray(me.following) ? me.following : [];
+    target.followers = Array.isArray(target.followers) ? target.followers : [];
+
+    const alreadyFollowing = me.following.some(
+      (id) => String(id) === String(targetId)
+    );
+    const shouldFollow =
+      typeof req.body?.follow === 'boolean'
+        ? req.body.follow
+        : !alreadyFollowing;
+
+    if (shouldFollow && !alreadyFollowing) {
+      me.following.push(target._id);
+      target.followers.push(me._id);
+    } else if (!shouldFollow && alreadyFollowing) {
+      me.following = me.following.filter(
+        (id) => String(id) !== String(targetId)
+      );
+      target.followers = target.followers.filter(
+        (id) => String(id) !== String(me._id)
+      );
+    }
+
+    await Promise.all([me.save(), target.save()]);
+
+    console.info('[FEED] Follow toggled', {
+      actorId: String(me._id),
+      targetId: String(target._id),
+      following: shouldFollow,
+      targetFollowersCount: target.followers.length,
+      actorFollowingCount: me.following.length,
+      time: new Date().toISOString(),
+    });
+
+    res.json({
+      ok: true,
+      following: shouldFollow,
+      isFollowing: shouldFollow,
+      followersCount: target.followers.length,
+      followingCount: me.following.length,
+    });
+  } catch (err) {
+    console.error('[FEED] POST /users/:id/follow error', {
+      targetId: req.params.id,
       userId: req.user?._id ? String(req.user._id) : undefined,
       message: err.message,
       time: new Date().toISOString(),
@@ -421,6 +620,41 @@ router.delete('/posts/:id', auth, async (req, res, next) => {
   }
 });
 
+// POST /api/feed/posts/:id/save (Save / Unsave post)
+router.post('/posts/:id/save', auth, async (req, res, next) => {
+  try {
+    const postId = req.params.id;
+    const shouldSave = Boolean(req.body?.saved);
+
+    if (!isValidObjectId(postId)) {
+      return res.json({ ok: true, saved: shouldSave });
+    }
+
+    const updateOp = shouldSave
+      ? { $addToSet: { savedPosts: postId } }
+      : { $pull: { savedPosts: postId } };
+
+    await User.findByIdAndUpdate(req.user._id, updateOp);
+
+    console.info('[FEED] Post save toggled', {
+      postId,
+      userId: String(req.user._id),
+      saved: shouldSave,
+      time: new Date().toISOString(),
+    });
+
+    res.json({ ok: true, saved: shouldSave });
+  } catch (err) {
+    console.error('[FEED] POST /posts/:id/save error', {
+      postId: req.params.id,
+      userId: req.user?._id ? String(req.user._id) : undefined,
+      message: err.message,
+      time: new Date().toISOString(),
+    });
+    next(err);
+  }
+});
+
 // POST /api/feed/stories/:id/react
 router.post('/stories/:id/react', auth, async (req, res, next) => {
   try {
@@ -527,9 +761,16 @@ router.get('/posts/:id/comments', auth, async (req, res, next) => {
       total: allComments.length,
     });
   } catch (err) {
+    console.error('[FEED] GET /posts/:id/comments error', {
+      postId: req.params.id,
+      userId: req.user?._id ? String(req.user._id) : undefined,
+      message: err.message,
+      time: new Date().toISOString(),
+    });
     next(err);
   }
 });
+
 // POST /api/feed/posts/:id/comments
 router.post('/posts/:id/comments', auth, async (req, res, next) => {
   try {
