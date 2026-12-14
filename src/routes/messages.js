@@ -14,6 +14,11 @@ function isValidObjectId(id) {
   return typeof id === 'string' && mongoose.Types.ObjectId.isValid(id);
 }
 
+function resolveUserAvatar(avatarVal) {
+  const cleaned = typeof avatarVal === 'string' ? avatarVal.trim() : '';
+  return cleaned || DEFAULT_AVATAR;
+}
+
 function formatTimeShort(dateVal) {
   if (!dateVal) return 'Now';
   const d = new Date(dateVal);
@@ -30,18 +35,17 @@ function formatClock(d) {
 function serializeThread(doc) {
   const peer = doc.peer && typeof doc.peer === 'object' ? doc.peer : {};
   const peerIdStr = String(peer._id || doc.peer || '');
+  const lastAt = doc.lastMessageAt || doc.updatedAt || new Date().toISOString();
   return {
     id: peerIdStr,
     threadId: String(doc._id),
     name: peer.name || peer.username || 'Vybr User',
     username: peer.username || '',
-    avatar:
-      peer.avatar ||
-      DEFAULT_AVATAR ||
-      `https://i.pravatar.cc/150?u=${encodeURIComponent(peerIdStr || String(doc._id))}`,
+    avatar: resolveUserAvatar(peer.avatar),
     online: Boolean(peer.visible),
     last: doc.lastMessage || 'Say hi!',
-    time: formatTimeShort(doc.lastMessageAt || doc.updatedAt),
+    time: formatTimeShort(lastAt),
+    lastMessageAt: new Date(lastAt).toISOString(),
     unread: Math.max(0, Number(doc.unreadCount) || 0),
   };
 }
@@ -132,24 +136,39 @@ router.get('/:peerId', auth, async (req, res, next) => {
       return res.status(400).json({ message: 'Invalid peerId' });
     }
 
-    const docs = await ChatMessage.find({
-      $or: [
-        { sender: me, recipient: peer },
-        { sender: peer, recipient: me },
-      ],
-    })
-      .sort({ createdAt: 1 })
-      .limit(100)
-      .lean();
+    const [peerUser, docs] = await Promise.all([
+      User.findById(peer).select('name username avatar visible').lean(),
+      ChatMessage.find({
+        $or: [
+          { sender: me, recipient: peer },
+          { sender: peer, recipient: me },
+        ],
+      })
+        .sort({ createdAt: 1 })
+        .limit(100)
+        .lean(),
+    ]);
 
     const messages = docs.map((m) => ({
       id: String(m._id),
       from: String(m.sender) === String(me) ? 'me' : 'them',
       text: m.text,
       time: formatClock(m.createdAt),
+      createdAt: new Date(m.createdAt).toISOString(),
     }));
 
-    res.json({ messages });
+    res.json({
+      messages,
+      peer: peerUser
+        ? {
+            id: String(peerUser._id),
+            name: peerUser.name || peerUser.username || 'Vybr User',
+            username: peerUser.username || '',
+            avatar: resolveUserAvatar(peerUser.avatar),
+            online: Boolean(peerUser.visible),
+          }
+        : undefined,
+    });
   } catch (err) {
     next(err);
   }
@@ -185,7 +204,7 @@ router.post('/:peerId', auth, async (req, res, next) => {
       text,
     });
 
-    const now = new Date();
+    const msgTimestamp = created.createdAt || new Date();
 
     await Promise.all([
       MessageThread.findOneAndUpdate(
@@ -193,7 +212,7 @@ router.post('/:peerId', auth, async (req, res, next) => {
         {
           $set: {
             lastMessage: text,
-            lastMessageAt: now,
+            lastMessageAt: msgTimestamp,
             unreadCount: 0,
           },
         },
@@ -204,7 +223,7 @@ router.post('/:peerId', auth, async (req, res, next) => {
         {
           $set: {
             lastMessage: text,
-            lastMessageAt: now,
+            lastMessageAt: msgTimestamp,
           },
           $inc: { unreadCount: 1 },
         },
@@ -216,7 +235,7 @@ router.post('/:peerId', auth, async (req, res, next) => {
       id: String(created._id),
       sender: String(me),
       recipient: String(peer),
-      time: now.toISOString(),
+      time: new Date(msgTimestamp).toISOString(),
     });
 
     res.status(201).json({
@@ -224,7 +243,8 @@ router.post('/:peerId', auth, async (req, res, next) => {
         id: String(created._id),
         from: 'me',
         text: created.text,
-        time: formatClock(created.createdAt),
+        time: formatClock(msgTimestamp),
+        createdAt: new Date(msgTimestamp).toISOString(),
       },
     });
   } catch (err) {
