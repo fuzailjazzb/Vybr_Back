@@ -45,6 +45,7 @@ app.use('/api/radar', require('./src/routes/radar'));
 app.use('/api/notifications', require('./src/routes/notifications'));
 app.use('/api/messages', require('./src/routes/messages'));
 app.use('/api/upload', require('./src/routes/upload'));
+app.use('/api/users', require('./src/routes/users'));
 
 app.use((req, res) => {
   res.status(404).json({ message: 'Route not found' });
