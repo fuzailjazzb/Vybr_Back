@@ -127,6 +127,7 @@ router.post('/', auth, async (req, res, next) => {
       userId: String(req.user._id),
       contentTypeHeader: req.headers['content-type'] || 'none',
       contentLengthHeader: req.headers['content-length'] || 'none',
+      hasBodyBase64: Boolean(req.body && typeof req.body.base64 === 'string' && req.body.base64.trim()),
     });
 
     await runSingleFileUpload(req, res);
@@ -139,11 +140,42 @@ router.post('/', auth, async (req, res, next) => {
       ...fileMeta,
     });
 
-    if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
+    let uploadBuffer = req.file?.buffer;
+    let effectiveMime = fileMeta.mimeType;
+    let effectiveFormat = fileMeta.fileFormat;
+    let sourceMode = 'multipart-file';
+
+    if (
+      (!uploadBuffer || uploadBuffer.length === 0) &&
+      typeof req.body?.base64 === 'string' &&
+      req.body.base64.trim()
+    ) {
+      const rawBase64 = req.body.base64.trim();
+      const dataUrlMatch = rawBase64.match(/^data:([^;]+);base64,(.+)$/s);
+      const base64Payload = dataUrlMatch ? dataUrlMatch[2] : rawBase64;
+      const inferredMime =
+        (dataUrlMatch && dataUrlMatch[1]) || req.body?.mimeType || 'image/jpeg';
+
+      uploadBuffer = Buffer.from(base64Payload, 'base64');
+      effectiveMime = String(inferredMime).toLowerCase();
+      effectiveFormat = effectiveMime.split('/')[1] || 'jpg';
+      sourceMode = 'base64-json';
+
+      console.log('[UPLOAD][BASE64_FALLBACK] Built buffer from req.body.base64', {
+        timestamp: new Date().toISOString(),
+        userId: String(req.user._id),
+        mimeType: effectiveMime,
+        fileFormat: effectiveFormat,
+        bufferBytes: uploadBuffer.length,
+        sizeMB: (uploadBuffer.length / (1024 * 1024)).toFixed(2),
+      });
+    }
+
+    if (!uploadBuffer || uploadBuffer.length === 0) {
       logUploadProblem(
         'MISSING_FILE_OR_BUFFER',
         req,
-        'Media file or buffer is missing in multipart request',
+        'Neither multipart file nor base64 media payload was received',
         400,
         fileMeta
       );
@@ -167,34 +199,35 @@ router.post('/', auth, async (req, res, next) => {
       });
     }
 
-    const mime = fileMeta.mimeType;
     const isVideo =
-      mime.startsWith('video/') ||
-      /^(mp4|mov|m4v|webm|3gp|avi|mkv)$/i.test(fileMeta.fileFormat);
+      effectiveMime.startsWith('video/') ||
+      /^(mp4|mov|m4v|webm|3gp|avi|mkv)$/i.test(effectiveFormat);
     const resourceType = isVideo ? 'video' : 'image';
 
     console.log('[UPLOAD][CLOUDINARY_START] Sending buffer to Cloudinary', {
       timestamp: new Date().toISOString(),
       userId: String(req.user._id),
+      sourceMode,
       resourceType,
-      fileFormat: fileMeta.fileFormat,
-      mimeType: fileMeta.mimeType,
-      sizeMB: fileMeta.sizeMB,
+      fileFormat: effectiveFormat,
+      mimeType: effectiveMime,
+      sizeMB: (uploadBuffer.length / (1024 * 1024)).toFixed(2),
     });
 
-    const result = await uploadToCloudinary(req.file.buffer, { resourceType });
+    const result = await uploadToCloudinary(uploadBuffer, { resourceType });
     const elapsedMs = Date.now() - startedAt;
 
     console.log('[UPLOAD][SUCCESS] Uploaded to Cloudinary', {
       timestamp: new Date().toISOString(),
       userId: String(req.user._id),
+      sourceMode,
       durationMs: elapsedMs,
       resourceType,
-      fileFormat: fileMeta.fileFormat,
-      mimeType: fileMeta.mimeType,
-      sizeMB: fileMeta.sizeMB,
+      fileFormat: effectiveFormat,
+      mimeType: effectiveMime,
+      sizeMB: (uploadBuffer.length / (1024 * 1024)).toFixed(2),
       publicId: result.public_id,
-      format: result.format || fileMeta.fileFormat,
+      format: result.format || effectiveFormat,
       width: result.width || null,
       height: result.height || null,
       durationSec: result.duration || null,
@@ -205,7 +238,7 @@ router.post('/', auth, async (req, res, next) => {
       url: result.secure_url,
       publicId: result.public_id,
       mediaType: isVideo ? 'video' : 'image',
-      format: result.format || fileMeta.fileFormat,
+      format: result.format || effectiveFormat,
       width: result.width,
       height: result.height,
     });
