@@ -28,19 +28,74 @@ function detectMediaType(mediaType, mediaUri = '') {
   return 'image';
 }
 
-function getMediaPreviewMeta(media) {
-  if (typeof media !== 'string' || !media.trim()) {
-    return { kind: 'none', scheme: 'none', length: 0 };
+function inspectFileAndMediaDetails(media, extra = {}) {
+  const raw = typeof media === 'string' ? media.trim() : '';
+  const isPresent = raw.length > 0;
+
+  let kind = 'missing';
+  let schemeOrMime = 'none';
+  let fileFormat = 'unknown';
+  let uriPreview = null;
+
+  if (isPresent) {
+    uriPreview = raw.length > 90 ? `${raw.slice(0, 90)}...` : raw;
+
+    if (raw.startsWith('data:')) {
+      kind = 'base64-data-url';
+      const semiIdx = raw.indexOf(';');
+      const mime = semiIdx > 5 ? raw.slice(5, semiIdx) : 'application/octet-stream';
+      schemeOrMime = mime;
+      fileFormat = mime.split('/')[1] || mime;
+    } else {
+      kind = 'uri';
+      const colonIdx = raw.indexOf(':');
+      schemeOrMime = colonIdx > 0 ? raw.slice(0, colonIdx) : 'unknown';
+
+      const cleanPath = raw.split('?')[0];
+      const extMatch = cleanPath.match(/\.([a-z0-9]+)$/i);
+      if (extMatch) {
+        fileFormat = extMatch[1].toLowerCase();
+      } else if (/^https?:\/\//i.test(raw)) {
+        if (raw.includes('/video/upload/')) fileFormat = 'cloudinary-video';
+        else if (raw.includes('/image/upload/')) fileFormat = 'cloudinary-image';
+        else fileFormat = 'remote-url';
+      }
+    }
   }
-  const trimmed = media.trim();
-  if (trimmed.startsWith('data:')) {
-    const mimeEnd = trimmed.indexOf(';');
-    const mime = mimeEnd > 5 ? trimmed.slice(5, mimeEnd) : 'data';
-    return { kind: 'base64', scheme: mime, length: trimmed.length };
-  }
-  const colonIdx = trimmed.indexOf(':');
-  const scheme = colonIdx > 0 ? trimmed.slice(0, colonIdx) : 'unknown';
-  return { kind: 'uri', scheme, length: trimmed.length };
+
+  const charLength = raw.length;
+  const approxBytes = raw.startsWith('data:')
+    ? Math.floor(((raw.split(',')[1] || '').length * 3) / 4)
+    : Buffer.byteLength(raw, 'utf8');
+
+  return {
+    hasMedia: isPresent,
+    kind,
+    schemeOrMime,
+    fileFormat,
+    declaredMediaType: extra.mediaType || null,
+    detectedMediaType: isPresent ? detectMediaType(extra.mediaType, raw) : null,
+    width: typeof extra.width === 'number' ? extra.width : null,
+    height: typeof extra.height === 'number' ? extra.height : null,
+    orientation: extra.orientation || null,
+    charLength,
+    approxBytes,
+    uriPreview,
+  };
+}
+
+function logBackendProblem(tag, req, errOrInfo, statusCode = 500) {
+  const isError = errOrInfo instanceof Error;
+  console.error(`[FEED][PROBLEM][${tag}]`, {
+    timestamp: new Date().toISOString(),
+    method: req.method,
+    originalUrl: req.originalUrl,
+    statusCode,
+    userId: req.user?._id ? String(req.user._id) : 'unauthenticated',
+    problem: isError ? errOrInfo.message : String(errOrInfo),
+    errorName: isError ? errOrInfo.name : 'ValidationOrStateIssue',
+    stack: isError ? errOrInfo.stack : undefined,
+  });
 }
 
 function formatRelativeTime(createdAt) {
@@ -143,6 +198,12 @@ function serializePost(doc, currentUserId, userMap = {}, savedSet = new Set()) {
 // GET /api/feed
 router.get('/', auth, async (req, res, next) => {
   try {
+    console.log('[FEED][API_HIT] GET /api/feed', {
+      timestamp: new Date().toISOString(),
+      userId: String(req.user._id),
+      query: req.query || {},
+    });
+
     const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
     const targetUserId = isValidObjectId(req.query?.targetUserId)
       ? req.query.targetUserId
@@ -220,15 +281,17 @@ router.get('/', auth, async (req, res, next) => {
     const followingCount = targetFollowing.length;
     const isFollowing = myFollowingIds.includes(String(targetUserId));
 
-    console.info('[FEED] Fetched feed', {
+    console.log('[FEED][SUCCESS] GET /api/feed response ready', {
+      timestamp: new Date().toISOString(),
       userId: String(req.user._id),
       targetUserId,
       storiesCount: storyDocs.length,
       postsCount: serializedPosts.length,
       videoPostsCount: videoPostIds.length,
+      videoPostIds,
       followersCount,
       followingCount,
-      time: new Date().toISOString(),
+      isFollowing,
     });
 
     res.json({
@@ -253,11 +316,7 @@ router.get('/', auth, async (req, res, next) => {
         : undefined,
     });
   } catch (err) {
-    console.error('[FEED] GET / error', {
-      userId: req.user?._id ? String(req.user._id) : undefined,
-      message: err.message,
-      time: new Date().toISOString(),
-    });
+    logBackendProblem('GET_FEED', req, err, 500);
     next(err);
   }
 });
@@ -265,7 +324,18 @@ router.get('/', auth, async (req, res, next) => {
 // PATCH /api/feed/profile (Update profile details & public/private flag)
 router.patch('/profile', auth, async (req, res, next) => {
   try {
-    const { name, username, avatar, bio, vibe, isPrivate } = req.body || {};
+    const body = req.body || {};
+    console.log('[FEED][API_HIT] PATCH /api/feed/profile', {
+      timestamp: new Date().toISOString(),
+      userId: String(req.user._id),
+      keysReceived: Object.keys(body),
+      avatarInfo: body.avatar
+        ? inspectFileAndMediaDetails(body.avatar, { mediaType: 'image' })
+        : null,
+      isPrivate: body.isPrivate,
+    });
+
+    const { name, username, avatar, bio, vibe, isPrivate } = body;
     const updates = {};
 
     if (typeof name === 'string' && name.trim()) {
@@ -296,14 +366,15 @@ router.patch('/profile', auth, async (req, res, next) => {
       .lean();
 
     if (!updatedUser) {
+      logBackendProblem('PATCH_PROFILE_NOT_FOUND', req, 'User not found', 404);
       return res.status(404).json({ message: 'User not found' });
     }
 
-    console.info('[FEED] Profile updated', {
+    console.log('[FEED][SUCCESS] PATCH /api/feed/profile updated', {
+      timestamp: new Date().toISOString(),
       userId: String(req.user._id),
       updatedFields: Object.keys(updates),
       isPrivate: Boolean(updatedUser.isPrivate),
-      time: new Date().toISOString(),
     });
 
     res.json({
@@ -325,11 +396,7 @@ router.patch('/profile', auth, async (req, res, next) => {
       },
     });
   } catch (err) {
-    console.error('[FEED] PATCH /profile error', {
-      userId: req.user?._id ? String(req.user._id) : undefined,
-      message: err.message,
-      time: new Date().toISOString(),
-    });
+    logBackendProblem('PATCH_PROFILE', req, err, 500);
     next(err);
   }
 });
@@ -337,11 +404,20 @@ router.patch('/profile', auth, async (req, res, next) => {
 // POST /api/feed/users/:id/follow (Follow / Unfollow user with real counts)
 router.post('/users/:id/follow', auth, async (req, res, next) => {
   try {
+    console.log('[FEED][API_HIT] POST /api/feed/users/:id/follow', {
+      timestamp: new Date().toISOString(),
+      actorId: String(req.user._id),
+      targetId: req.params.id,
+      body: req.body || {},
+    });
+
     const targetId = req.params.id;
     if (!isValidObjectId(targetId)) {
+      logBackendProblem('FOLLOW_INVALID_ID', req, 'Invalid target user ID', 400);
       return res.status(400).json({ message: 'Invalid user ID' });
     }
     if (String(targetId) === String(req.user._id)) {
+      logBackendProblem('FOLLOW_SELF', req, 'User attempted to follow self', 400);
       return res.status(400).json({ message: 'You cannot follow yourself' });
     }
 
@@ -351,6 +427,7 @@ router.post('/users/:id/follow', auth, async (req, res, next) => {
     ]);
 
     if (!me || !target) {
+      logBackendProblem('FOLLOW_USER_NOT_FOUND', req, 'Target or actor user not found', 404);
       return res.status(404).json({ message: 'User not found' });
     }
 
@@ -379,13 +456,13 @@ router.post('/users/:id/follow', auth, async (req, res, next) => {
 
     await Promise.all([me.save(), target.save()]);
 
-    console.info('[FEED] Follow toggled', {
+    console.log('[FEED][SUCCESS] Follow toggled', {
+      timestamp: new Date().toISOString(),
       actorId: String(me._id),
       targetId: String(target._id),
       following: shouldFollow,
       targetFollowersCount: target.followers.length,
       actorFollowingCount: me.following.length,
-      time: new Date().toISOString(),
     });
 
     res.json({
@@ -396,12 +473,7 @@ router.post('/users/:id/follow', auth, async (req, res, next) => {
       followingCount: me.following.length,
     });
   } catch (err) {
-    console.error('[FEED] POST /users/:id/follow error', {
-      targetId: req.params.id,
-      userId: req.user?._id ? String(req.user._id) : undefined,
-      message: err.message,
-      time: new Date().toISOString(),
-    });
+    logBackendProblem('FOLLOW_USER', req, err, 500);
     next(err);
   }
 });
@@ -410,20 +482,33 @@ router.post('/users/:id/follow', auth, async (req, res, next) => {
 router.post('/stories', auth, async (req, res, next) => {
   try {
     const { image, caption, mediaType, width, height } = req.body || {};
+    const fileDetails = inspectFileAndMediaDetails(image, {
+      mediaType,
+      width,
+      height,
+    });
+
+    console.log('[FEED][API_HIT][UPLOAD_STORY] POST /api/feed/stories', {
+      timestamp: new Date().toISOString(),
+      userId: String(req.user._id),
+      uploadTarget: 'story',
+      captionLength: typeof caption === 'string' ? caption.trim().length : 0,
+      fileDetails,
+    });
+
     if (typeof image !== 'string' || !image.trim()) {
-      console.warn('[FEED] POST /stories missing media', {
-        userId: String(req.user._id),
-        time: new Date().toISOString(),
-      });
+      logBackendProblem('STORY_MISSING_MEDIA', req, 'Story media is required', 400);
       return res.status(400).json({ message: 'Story media is required' });
     }
 
     const { displayName, avatar } = await resolveRealUser(req.user);
     if (!displayName) {
-      console.warn('[FEED] POST /stories missing profile name', {
-        userId: String(req.user._id),
-        time: new Date().toISOString(),
-      });
+      logBackendProblem(
+        'STORY_MISSING_PROFILE_NAME',
+        req,
+        'Profile name is missing before posting a story',
+        400
+      );
       return res
         .status(400)
         .json({ message: 'Complete your profile name before posting a story' });
@@ -443,22 +528,23 @@ router.post('/stories', auth, async (req, res, next) => {
       expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
     });
 
-    console.info('[FEED] Story created', {
-      id: String(created._id),
+    console.log('[FEED][SUCCESS][UPLOAD_STORY] Story saved to DB', {
+      timestamp: new Date().toISOString(),
+      storyId: String(created._id),
       userId: String(req.user._id),
       author: displayName,
       mediaType: created.mediaType,
-      mediaMeta: getMediaPreviewMeta(created.image),
-      time: new Date().toISOString(),
+      fileDetails: inspectFileAndMediaDetails(created.image, {
+        mediaType: created.mediaType,
+        width: created.width,
+        height: created.height,
+      }),
+      expiresAt: created.expiresAt,
     });
 
     res.status(201).json({ story: serializeStory(created) });
   } catch (err) {
-    console.error('[FEED] POST /stories error', {
-      userId: req.user?._id ? String(req.user._id) : undefined,
-      message: err.message,
-      time: new Date().toISOString(),
-    });
+    logBackendProblem('POST_STORY', req, err, 500);
     next(err);
   }
 });
@@ -468,20 +554,43 @@ router.post('/posts', auth, async (req, res, next) => {
   try {
     const { image, caption, vibe, mediaType, width, height, orientation } =
       req.body || {};
+
+    const resolvedOrientation =
+      orientation === 'horizontal' || orientation === 'vertical'
+        ? orientation
+        : typeof width === 'number' && typeof height === 'number' && width > height
+        ? 'horizontal'
+        : 'vertical';
+
+    const fileDetails = inspectFileAndMediaDetails(image, {
+      mediaType,
+      width,
+      height,
+      orientation: resolvedOrientation,
+    });
+
+    console.log('[FEED][API_HIT][UPLOAD_POST] POST /api/feed/posts', {
+      timestamp: new Date().toISOString(),
+      userId: String(req.user._id),
+      uploadTarget: 'post',
+      vibe: typeof vibe === 'string' && vibe.trim() ? vibe.trim() : 'Vybr Moment',
+      captionText: typeof caption === 'string' ? caption.trim() : '',
+      fileDetails,
+    });
+
     if (typeof image !== 'string' || !image.trim()) {
-      console.warn('[FEED] POST /posts missing media', {
-        userId: String(req.user._id),
-        time: new Date().toISOString(),
-      });
+      logBackendProblem('POST_MISSING_MEDIA', req, 'Post media is required', 400);
       return res.status(400).json({ message: 'Post media is required' });
     }
 
     const { displayName, handle, avatar } = await resolveRealUser(req.user);
     if (!displayName) {
-      console.warn('[FEED] POST /posts missing profile name', {
-        userId: String(req.user._id),
-        time: new Date().toISOString(),
-      });
+      logBackendProblem(
+        'POST_MISSING_PROFILE_NAME',
+        req,
+        'Profile name is missing before posting',
+        400
+      );
       return res
         .status(400)
         .json({ message: 'Complete your profile name before posting' });
@@ -491,12 +600,6 @@ router.post('/posts', auth, async (req, res, next) => {
       typeof caption === 'string' && caption.trim() ? caption.trim() : '';
 
     const resolvedMediaType = detectMediaType(mediaType, image);
-    const resolvedOrientation =
-      orientation === 'horizontal' || orientation === 'vertical'
-        ? orientation
-        : typeof width === 'number' && typeof height === 'number' && width > height
-        ? 'horizontal'
-        : 'vertical';
 
     const created = await Post.create({
       authorId: req.user._id,
@@ -514,23 +617,25 @@ router.post('/posts', auth, async (req, res, next) => {
       comments: 0,
     });
 
-    console.info('[FEED] Post created', {
-      id: String(created._id),
+    console.log('[FEED][SUCCESS][UPLOAD_POST] Post saved to DB', {
+      timestamp: new Date().toISOString(),
+      postId: String(created._id),
       userId: String(req.user._id),
       author: displayName,
+      handle,
       mediaType: created.mediaType,
       orientation: created.orientation,
-      mediaMeta: getMediaPreviewMeta(created.image),
-      time: new Date().toISOString(),
+      fileDetails: inspectFileAndMediaDetails(created.image, {
+        mediaType: created.mediaType,
+        width: created.width,
+        height: created.height,
+        orientation: created.orientation,
+      }),
     });
 
     res.status(201).json({ post: serializePost(created, req.user._id) });
   } catch (err) {
-    console.error('[FEED] POST /posts error', {
-      userId: req.user?._id ? String(req.user._id) : undefined,
-      message: err.message,
-      time: new Date().toISOString(),
-    });
+    logBackendProblem('POST_CREATE', req, err, 500);
     next(err);
   }
 });
@@ -538,44 +643,52 @@ router.post('/posts', auth, async (req, res, next) => {
 // PATCH /api/feed/posts/:id (Edit caption)
 router.patch('/posts/:id', auth, async (req, res, next) => {
   try {
+    console.log('[FEED][API_HIT] PATCH /api/feed/posts/:id', {
+      timestamp: new Date().toISOString(),
+      userId: String(req.user._id),
+      postId: req.params.id,
+      body: req.body || {},
+    });
+
     if (!isValidObjectId(req.params.id)) {
-      console.warn('[FEED] PATCH /posts/:id invalid ID', {
-        postId: req.params.id,
-        userId: String(req.user._id),
-      });
+      logBackendProblem('PATCH_POST_INVALID_ID', req, 'Invalid post ID', 400);
       return res.status(400).json({ message: 'Invalid post ID' });
     }
     const caption =
       typeof req.body?.caption === 'string' ? req.body.caption.trim() : '';
     if (!caption) {
+      logBackendProblem('PATCH_POST_EMPTY_CAPTION', req, 'Caption is required', 400);
       return res.status(400).json({ message: 'Caption is required' });
     }
 
     const post = await Post.findById(req.params.id);
     if (!post) {
+      logBackendProblem('PATCH_POST_NOT_FOUND', req, 'Post not found', 404);
       return res.status(404).json({ message: 'Post not found' });
     }
     if (String(post.authorId) !== String(req.user._id)) {
+      logBackendProblem(
+        'PATCH_POST_FORBIDDEN',
+        req,
+        'User tried to edit another user post',
+        403
+      );
       return res.status(403).json({ message: 'You can only edit your own post' });
     }
 
     post.caption = caption;
     await post.save();
 
-    console.info('[FEED] Post caption updated', {
+    console.log('[FEED][SUCCESS] Post caption updated', {
+      timestamp: new Date().toISOString(),
       postId: String(post._id),
       userId: String(req.user._id),
-      time: new Date().toISOString(),
+      caption: post.caption,
     });
 
     res.json({ post: serializePost(post, req.user._id) });
   } catch (err) {
-    console.error('[FEED] PATCH /posts/:id error', {
-      postId: req.params.id,
-      userId: req.user?._id ? String(req.user._id) : undefined,
-      message: err.message,
-      time: new Date().toISOString(),
-    });
+    logBackendProblem('PATCH_POST', req, err, 500);
     next(err);
   }
 });
@@ -583,18 +696,28 @@ router.patch('/posts/:id', auth, async (req, res, next) => {
 // DELETE /api/feed/posts/:id (Delete post)
 router.delete('/posts/:id', auth, async (req, res, next) => {
   try {
+    console.log('[FEED][API_HIT] DELETE /api/feed/posts/:id', {
+      timestamp: new Date().toISOString(),
+      userId: String(req.user._id),
+      postId: req.params.id,
+    });
+
     if (!isValidObjectId(req.params.id)) {
-      console.warn('[FEED] DELETE /posts/:id invalid ID', {
-        postId: req.params.id,
-        userId: String(req.user._id),
-      });
+      logBackendProblem('DELETE_POST_INVALID_ID', req, 'Invalid post ID', 400);
       return res.status(400).json({ message: 'Invalid post ID' });
     }
     const post = await Post.findById(req.params.id);
     if (!post) {
+      logBackendProblem('DELETE_POST_NOT_FOUND', req, 'Post not found', 404);
       return res.status(404).json({ message: 'Post not found' });
     }
     if (String(post.authorId) !== String(req.user._id)) {
+      logBackendProblem(
+        'DELETE_POST_FORBIDDEN',
+        req,
+        'User tried to delete another user post',
+        403
+      );
       return res
         .status(403)
         .json({ message: 'You can only delete your own post' });
@@ -602,20 +725,15 @@ router.delete('/posts/:id', auth, async (req, res, next) => {
 
     await post.deleteOne();
 
-    console.info('[FEED] Post deleted', {
+    console.log('[FEED][SUCCESS] Post deleted', {
+      timestamp: new Date().toISOString(),
       postId: String(post._id),
       userId: String(req.user._id),
-      time: new Date().toISOString(),
     });
 
     res.json({ ok: true });
   } catch (err) {
-    console.error('[FEED] DELETE /posts/:id error', {
-      postId: req.params.id,
-      userId: req.user?._id ? String(req.user._id) : undefined,
-      message: err.message,
-      time: new Date().toISOString(),
-    });
+    logBackendProblem('DELETE_POST', req, err, 500);
     next(err);
   }
 });
@@ -623,10 +741,23 @@ router.delete('/posts/:id', auth, async (req, res, next) => {
 // POST /api/feed/posts/:id/save (Save / Unsave post)
 router.post('/posts/:id/save', auth, async (req, res, next) => {
   try {
+    console.log('[FEED][API_HIT] POST /api/feed/posts/:id/save', {
+      timestamp: new Date().toISOString(),
+      userId: String(req.user._id),
+      postId: req.params.id,
+      body: req.body || {},
+    });
+
     const postId = req.params.id;
     const shouldSave = Boolean(req.body?.saved);
 
     if (!isValidObjectId(postId)) {
+      console.warn('[FEED][WARN] Save called on non-ObjectId post', {
+        timestamp: new Date().toISOString(),
+        postId,
+        userId: String(req.user._id),
+        saved: shouldSave,
+      });
       return res.json({ ok: true, saved: shouldSave });
     }
 
@@ -636,21 +767,16 @@ router.post('/posts/:id/save', auth, async (req, res, next) => {
 
     await User.findByIdAndUpdate(req.user._id, updateOp);
 
-    console.info('[FEED] Post save toggled', {
+    console.log('[FEED][SUCCESS] Post save toggled', {
+      timestamp: new Date().toISOString(),
       postId,
       userId: String(req.user._id),
       saved: shouldSave,
-      time: new Date().toISOString(),
     });
 
     res.json({ ok: true, saved: shouldSave });
   } catch (err) {
-    console.error('[FEED] POST /posts/:id/save error', {
-      postId: req.params.id,
-      userId: req.user?._id ? String(req.user._id) : undefined,
-      message: err.message,
-      time: new Date().toISOString(),
-    });
+    logBackendProblem('SAVE_POST', req, err, 500);
     next(err);
   }
 });
@@ -661,22 +787,17 @@ router.post('/stories/:id/react', auth, async (req, res, next) => {
     const { liked, comment } = req.body || {};
     const hasComment = Boolean(comment && String(comment).trim());
 
-    console.info('[FEED] Story reaction', {
+    console.log('[FEED][API_HIT] POST /api/feed/stories/:id/react', {
+      timestamp: new Date().toISOString(),
       storyId: req.params.id,
       userId: String(req.user._id),
       liked: Boolean(liked),
       hasComment,
-      time: new Date().toISOString(),
     });
 
     res.json({ ok: true });
   } catch (err) {
-    console.error('[FEED] POST /stories/:id/react error', {
-      storyId: req.params.id,
-      userId: req.user?._id ? String(req.user._id) : undefined,
-      message: err.message,
-      time: new Date().toISOString(),
-    });
+    logBackendProblem('STORY_REACT', req, err, 500);
     next(err);
   }
 });
@@ -687,13 +808,21 @@ router.post('/posts/:id/like', auth, async (req, res, next) => {
     const { liked, likes } = req.body || {};
     const fallbackLikes = Math.max(0, Number(likes) || 0);
 
+    console.log('[FEED][API_HIT] POST /api/feed/posts/:id/like', {
+      timestamp: new Date().toISOString(),
+      postId: req.params.id,
+      userId: String(req.user._id),
+      liked: Boolean(liked),
+      fallbackLikes,
+    });
+
     if (!isValidObjectId(req.params.id)) {
-      console.info('[FEED] Post like on non-ObjectId item', {
+      console.warn('[FEED][WARN] Post like on non-ObjectId item', {
+        timestamp: new Date().toISOString(),
         postId: req.params.id,
         userId: String(req.user._id),
         liked: Boolean(liked),
         likes: fallbackLikes,
-        time: new Date().toISOString(),
       });
       return res.json({ ok: true, likes: fallbackLikes });
     }
@@ -706,6 +835,7 @@ router.post('/posts/:id/like', auth, async (req, res, next) => {
     );
 
     if (!updated) {
+      logBackendProblem('LIKE_POST_NOT_FOUND', req, 'Post not found for like', 404);
       return res.json({ ok: true, likes: fallbackLikes });
     }
 
@@ -715,22 +845,17 @@ router.post('/posts/:id/like', auth, async (req, res, next) => {
       await updated.save();
     }
 
-    console.info('[FEED] Post like updated', {
+    console.log('[FEED][SUCCESS] Post like updated', {
+      timestamp: new Date().toISOString(),
       postId: String(updated._id),
       userId: String(req.user._id),
       liked: Boolean(liked),
       likes: safeLikes,
-      time: new Date().toISOString(),
     });
 
     res.json({ ok: true, likes: safeLikes });
   } catch (err) {
-    console.error('[FEED] POST /posts/:id/like error', {
-      postId: req.params.id,
-      userId: req.user?._id ? String(req.user._id) : undefined,
-      message: err.message,
-      time: new Date().toISOString(),
-    });
+    logBackendProblem('LIKE_POST', req, err, 500);
     next(err);
   }
 });
@@ -738,6 +863,13 @@ router.post('/posts/:id/like', auth, async (req, res, next) => {
 // GET /api/feed/posts/:id/comments
 router.get('/posts/:id/comments', auth, async (req, res, next) => {
   try {
+    console.log('[FEED][API_HIT] GET /api/feed/posts/:id/comments', {
+      timestamp: new Date().toISOString(),
+      postId: req.params.id,
+      userId: String(req.user._id),
+      query: req.query || {},
+    });
+
     if (!isValidObjectId(req.params.id)) {
       return res.json({ comments: [], total: 0 });
     }
@@ -756,17 +888,19 @@ router.get('/posts/:id/comments', auth, async (req, res, next) => {
         ? allComments.slice(skip, skip + limit)
         : allComments;
 
+    console.log('[FEED][SUCCESS] GET /api/feed/posts/:id/comments fetched', {
+      timestamp: new Date().toISOString(),
+      postId: req.params.id,
+      returnedCount: sliced.length,
+      total: allComments.length,
+    });
+
     res.json({
       comments: sliced,
       total: allComments.length,
     });
   } catch (err) {
-    console.error('[FEED] GET /posts/:id/comments error', {
-      postId: req.params.id,
-      userId: req.user?._id ? String(req.user._id) : undefined,
-      message: err.message,
-      time: new Date().toISOString(),
-    });
+    logBackendProblem('GET_COMMENTS', req, err, 500);
     next(err);
   }
 });
@@ -775,7 +909,16 @@ router.get('/posts/:id/comments', auth, async (req, res, next) => {
 router.post('/posts/:id/comments', auth, async (req, res, next) => {
   try {
     const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+
+    console.log('[FEED][API_HIT] POST /api/feed/posts/:id/comments', {
+      timestamp: new Date().toISOString(),
+      postId: req.params.id,
+      userId: String(req.user._id),
+      textLength: text.length,
+    });
+
     if (!text) {
+      logBackendProblem('COMMENT_EMPTY_TEXT', req, 'Comment text is required', 400);
       return res.status(400).json({ message: 'Comment text is required' });
     }
 
@@ -805,12 +948,12 @@ router.post('/posts/:id/comments', auth, async (req, res, next) => {
       { new: true }
     );
 
-    console.info('[FEED] Comment persisted to post', {
+    console.log('[FEED][SUCCESS] Comment persisted to post', {
+      timestamp: new Date().toISOString(),
       postId: req.params.id,
       userId: String(req.user._id),
       commentId: commentItem.id,
       commentsCount: updated ? Number(updated.comments) : undefined,
-      time: new Date().toISOString(),
     });
 
     res.status(201).json({
@@ -818,12 +961,7 @@ router.post('/posts/:id/comments', auth, async (req, res, next) => {
       commentsCount: updated ? Number(updated.comments) : undefined,
     });
   } catch (err) {
-    console.error('[FEED] POST /posts/:id/comments error', {
-      postId: req.params.id,
-      userId: req.user?._id ? String(req.user._id) : undefined,
-      message: err.message,
-      time: new Date().toISOString(),
-    });
+    logBackendProblem('POST_COMMENT', req, err, 500);
     next(err);
   }
 });
