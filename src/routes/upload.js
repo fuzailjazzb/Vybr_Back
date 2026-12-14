@@ -83,15 +83,31 @@ function inspectIncomingFile(file) {
 
 function logUploadProblem(stage, req, errOrInfo, statusCode = 500, fileMeta = null) {
   const isError = errOrInfo instanceof Error;
+  const isObj = errOrInfo && typeof errOrInfo === 'object';
+
+  const resolvedMessage = isError
+    ? errOrInfo.message
+    : isObj
+    ? errOrInfo.message || errOrInfo.error?.message || JSON.stringify(errOrInfo)
+    : String(errOrInfo);
+
+  const resolvedHttpCode = isObj
+    ? errOrInfo.http_code || errOrInfo.statusCode || errOrInfo.status || statusCode
+    : statusCode;
+
   console.error(`[UPLOAD][PROBLEM][${stage}]`, {
     timestamp: new Date().toISOString(),
     method: req.method,
     originalUrl: req.originalUrl,
-    statusCode,
+    statusCode: resolvedHttpCode,
     userId: req.user?._id ? String(req.user._id) : 'unauthenticated',
-    problem: isError ? errOrInfo.message : String(errOrInfo),
-    errorName: isError ? errOrInfo.name : 'UploadError',
-    errorCode: isError && errOrInfo.code ? errOrInfo.code : undefined,
+    problem: resolvedMessage,
+    errorName: isError
+      ? errOrInfo.name
+      : isObj && errOrInfo.name
+      ? errOrInfo.name
+      : 'UploadError',
+    errorCode: isObj && errOrInfo.code ? errOrInfo.code : undefined,
     fileMeta,
     stack: isError ? errOrInfo.stack : undefined,
   });
@@ -127,7 +143,9 @@ router.post('/', auth, async (req, res, next) => {
       userId: String(req.user._id),
       contentTypeHeader: req.headers['content-type'] || 'none',
       contentLengthHeader: req.headers['content-length'] || 'none',
-      hasBodyBase64: Boolean(req.body && typeof req.body.base64 === 'string' && req.body.base64.trim()),
+      hasBodyBase64: Boolean(
+        req.body && typeof req.body.base64 === 'string' && req.body.base64.trim()
+      ),
     });
 
     await runSingleFileUpload(req, res);
