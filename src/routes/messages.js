@@ -7,6 +7,9 @@ const auth = require('../middleware/auth');
 
 const router = express.Router();
 
+const DEFAULT_AVATAR =
+  'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200&auto=format&fit=crop';
+
 function isValidObjectId(id) {
   return typeof id === 'string' && mongoose.Types.ObjectId.isValid(id);
 }
@@ -26,18 +29,20 @@ function formatClock(d) {
 
 function serializeThread(doc) {
   const peer = doc.peer && typeof doc.peer === 'object' ? doc.peer : {};
+  const peerIdStr = String(peer._id || doc.peer || '');
   return {
-    id: String(peer._id || doc.peer),
+    id: peerIdStr,
     threadId: String(doc._id),
     name: peer.name || peer.username || 'Vybr User',
     username: peer.username || '',
     avatar:
       peer.avatar ||
-      `https://i.pravatar.cc/150?u=${encodeURIComponent(String(peer._id || doc._id))}`,
+      DEFAULT_AVATAR ||
+      `https://i.pravatar.cc/150?u=${encodeURIComponent(peerIdStr || String(doc._id))}`,
     online: Boolean(peer.visible),
     last: doc.lastMessage || 'Say hi!',
     time: formatTimeShort(doc.lastMessageAt || doc.updatedAt),
-    unread: Number(doc.unreadCount) || 0,
+    unread: Math.max(0, Number(doc.unreadCount) || 0),
   };
 }
 
@@ -45,7 +50,7 @@ function serializeThread(doc) {
 router.get('/', auth, async (req, res, next) => {
   try {
     const threads = await MessageThread.find({ owner: req.user._id })
-      .sort({ lastMessageAt: -1 })
+      .sort({ lastMessageAt: -1, updatedAt: -1 })
       .populate('peer', 'name username avatar visible vibe');
 
     res.json({
@@ -134,7 +139,8 @@ router.get('/:peerId', auth, async (req, res, next) => {
       ],
     })
       .sort({ createdAt: 1 })
-      .limit(100);
+      .limit(100)
+      .lean();
 
     const messages = docs.map((m) => ({
       id: String(m._id),
@@ -257,6 +263,34 @@ router.delete('/message/:messageId', auth, async (req, res, next) => {
     if (!deleted) {
       return res.status(404).json({ message: 'Message not found' });
     }
+
+    const latestRemaining = await ChatMessage.findOne({
+      $or: [
+        { sender: deleted.sender, recipient: deleted.recipient },
+        { sender: deleted.recipient, recipient: deleted.sender },
+      ],
+    })
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const nextLastMessage = latestRemaining
+      ? latestRemaining.text
+      : 'Message deleted';
+    const nextLastAt = latestRemaining
+      ? latestRemaining.createdAt
+      : new Date();
+
+    await Promise.all([
+      MessageThread.findOneAndUpdate(
+        { owner: deleted.sender, peer: deleted.recipient },
+        { $set: { lastMessage: nextLastMessage, lastMessageAt: nextLastAt } }
+      ),
+      MessageThread.findOneAndUpdate(
+        { owner: deleted.recipient, peer: deleted.sender },
+        { $set: { lastMessage: nextLastMessage, lastMessageAt: nextLastAt } }
+      ),
+    ]);
+
     res.json({ ok: true, id: String(deleted._id) });
   } catch (err) {
     next(err);
@@ -274,6 +308,16 @@ router.delete('/:peerId', auth, async (req, res, next) => {
       owner: req.user._id,
       peer: req.params.peerId,
     });
+
+    if (String(req.query?.deleteMessages) === 'true') {
+      await ChatMessage.deleteMany({
+        $or: [
+          { sender: req.user._id, recipient: req.params.peerId },
+          { sender: req.params.peerId, recipient: req.user._id },
+        ],
+      });
+    }
+
     res.json({ ok: true });
   } catch (err) {
     next(err);

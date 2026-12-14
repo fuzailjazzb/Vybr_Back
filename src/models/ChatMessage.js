@@ -1,4 +1,3 @@
-// src/models/ChatMessage.js
 const mongoose = require('mongoose');
 
 const ChatMessageSchema = new mongoose.Schema(
@@ -24,5 +23,7 @@ const ChatMessageSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+ChatMessageSchema.index({ sender: 1, recipient: 1, createdAt: 1 });
 
 module.exports = mongoose.model('ChatMessage', ChatMessageSchema);

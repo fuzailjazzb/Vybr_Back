@@ -1,4 +1,3 @@
-// src/models/MessageThread.js
 const mongoose = require('mongoose');
 
 const MessageThreadSchema = new mongoose.Schema(
@@ -18,6 +17,7 @@ const MessageThreadSchema = new mongoose.Schema(
       type: String,
       default: 'Say hi to start chatting!',
       trim: true,
+      maxlength: 2000,
     },
     lastMessageAt: {
       type: Date,
