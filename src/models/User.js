@@ -91,7 +91,7 @@ userSchema.index({ friends: 1 });
 userSchema.index({ blockedUsers: 1 });
 
 // Keep GeoJSON Point valid: remove location when hidden or coordinates incomplete
-userSchema.pre('validate', function sanitizeGeoLocation(next) {
+userSchema.pre('validate', function sanitizeGeoLocation() {
   const coords = this.location?.coordinates;
   const hasValidCoords =
     Array.isArray(coords) &&
@@ -106,8 +106,6 @@ userSchema.pre('validate', function sanitizeGeoLocation(next) {
   } else if (!this.location?.type) {
     this.location.type = 'Point';
   }
-
-  next();
 });
 
 module.exports = mongoose.model('User', userSchema);
