@@ -1,9 +1,11 @@
 require('dotenv').config();
+const http = require('http');
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const connectDB = require('./src/config/db');
+const { attachCallSignaling } = require('./src/socket/callSignaling');
 
 const feedRoutes = require('./src/routes/feed');
 
@@ -64,12 +66,14 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 5000;
-let server;
+const server = http.createServer(app);
+const io = attachCallSignaling(server);
+app.set('io', io);
 
 connectDB()
   .then(() => {
-    server = app.listen(PORT, '0.0.0.0', () => {
-      console.log(`Vybr API running on port ${PORT}`);
+    server.listen(PORT, '0.0.0.0', () => {
+      console.log(`Vybr API + Socket.IO running on port ${PORT}`);
     });
   })
   .catch((err) => {
@@ -79,6 +83,9 @@ connectDB()
 
 const shutdown = (signal) => {
   console.info(`[SERVER] ${signal} received, closing cleanly...`);
+  if (io) {
+    io.close();
+  }
   if (server) {
     server.close(() => process.exit(0));
   } else {
